@@ -432,6 +432,8 @@ pub(super) struct CapturerInfo {
     pub current: usize,
     pub privacy_mode_id: i32,
     pub _capturer_privacy_mode_id: i32,
+    #[cfg(target_os = "macos")]
+    pub privacy_capture_generation: u64,
     pub capturer: Box<dyn TraitCapturer>,
 }
 
@@ -525,12 +527,18 @@ fn get_capturer_monitor(
             log::info!("In privacy mode, the peer side cannot watch the screen");
         }
     }
+    #[cfg(target_os = "macos")]
+    let privacy_capture_generation = crate::privacy_mode::macos::capture_generation();
+    #[cfg(target_os = "macos")]
+    crate::privacy_mode::macos::sync_capture_exclusions();
     let capturer = create_capturer(
         capturer_privacy_mode_id,
         display,
         current,
         portable_service_running,
     )?;
+    #[cfg(target_os = "macos")]
+    crate::privacy_mode::macos::check_capture_backend();
     Ok(CapturerInfo {
         origin,
         width,
@@ -539,6 +547,8 @@ fn get_capturer_monitor(
         current,
         privacy_mode_id,
         _capturer_privacy_mode_id: capturer_privacy_mode_id,
+        #[cfg(target_os = "macos")]
+        privacy_capture_generation,
         capturer,
     })
 }
@@ -580,6 +590,8 @@ fn get_capturer_camera(current: usize) -> ResultType<CapturerInfo> {
         current,
         privacy_mode_id,
         _capturer_privacy_mode_id: privacy_mode_id,
+        #[cfg(target_os = "macos")]
+        privacy_capture_generation: crate::privacy_mode::macos::capture_generation(),
         capturer,
     });
 }
@@ -1262,6 +1274,11 @@ fn check_privacy_mode_changed(
         }
         log::info!("switch due to privacy mode changed");
         try_broadcast_display_changed(&sp, display_idx, ci, true).ok();
+        bail!("SWITCH");
+    }
+    #[cfg(target_os = "macos")]
+    if ci.privacy_capture_generation != crate::privacy_mode::macos::capture_generation() {
+        log::info!("switch due to privacy mode cover changed");
         bail!("SWITCH");
     }
     Ok(())

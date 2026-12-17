@@ -24,6 +24,8 @@ fn build_mac() {
         }
     }
     b.flag("-std=c++17").file(file).compile("macos");
+    // CALayer for the privacy mode image overlay.
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rerun-if-changed={}", file);
 }
 

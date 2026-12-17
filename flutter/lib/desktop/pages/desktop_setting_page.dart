@@ -1291,6 +1291,8 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               _OptionCheckBox(
                   context, 'Enable privacy mode', kOptionEnablePrivacyMode,
                   enabled: enabled, fakeValue: fakeValue),
+            if (isMacOS && bind.mainSupportedPrivacyModeImpls() != '[]')
+              _PrivacyModeImage(enabled: enabled),
             _OptionCheckBox(context, 'Enable remote configuration modification',
                 kOptionAllowRemoteConfigModification,
                 enabled: enabled, fakeValue: fakeValue),
@@ -3454,3 +3456,72 @@ void changeSocks5Proxy() async {
 }
 
 //#endregion
+
+const String _kOptionPrivacyModeImage = 'privacy-mode-image';
+
+/// macOS: the image shown on this computer's screens while privacy mode is on.
+/// The Rust side copies the chosen file into the config directory and stores that copy's path.
+class _PrivacyModeImage extends StatefulWidget {
+  final bool enabled;
+  const _PrivacyModeImage({Key? key, required this.enabled}) : super(key: key);
+
+  @override
+  State<_PrivacyModeImage> createState() => _PrivacyModeImageState();
+}
+
+class _PrivacyModeImageState extends State<_PrivacyModeImage> {
+  @override
+  Widget build(BuildContext context) {
+    final path = bind.mainGetOptionSync(key: _kOptionPrivacyModeImage);
+    final imageFile = File(path);
+    final hasImage = path.isNotEmpty && imageFile.existsSync();
+    final enabled =
+        widget.enabled && !isOptionFixed(_kOptionPrivacyModeImage);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(translate('Privacy mode image')),
+        Text(
+          translate('privacy_mode_image_tip'),
+          style: TextStyle(fontSize: 12, color: Theme.of(context).hintColor),
+        ).marginOnly(top: 2),
+        if (hasImage)
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: Image.file(imageFile,
+                key: ValueKey(path), height: 72, fit: BoxFit.cover),
+          ).marginOnly(top: 6),
+        Row(
+          children: [
+            ElevatedButton(
+              onPressed: enabled ? _choose : null,
+              child: Text(translate('Choose image'))
+                  .marginSymmetric(horizontal: 15),
+            ),
+            if (hasImage)
+              ElevatedButton(
+                onPressed: enabled ? () => _set('') : null,
+                child: Text(translate('Use black screen'))
+                    .marginSymmetric(horizontal: 15),
+              ).marginOnly(left: 8),
+          ],
+        ).marginOnly(top: 6),
+      ],
+    ).marginOnly(left: _kContentHMargin, top: 8, bottom: 8);
+  }
+
+  Future<void> _choose() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['png', 'jpg', 'jpeg'],
+    );
+    if (result == null || result.files.isEmpty) return;
+    final path = result.files.first.path;
+    if (path != null) await _set(path);
+  }
+
+  Future<void> _set(String value) async {
+    await bind.mainSetOption(key: _kOptionPrivacyModeImage, value: value);
+    if (mounted) setState(() {});
+  }
+}

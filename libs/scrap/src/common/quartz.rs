@@ -1,9 +1,26 @@
 use crate::{quartz, Frame, Pixfmt};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, TryLockError,
+};
 use std::{io, mem};
 
-pub fn uses_screen_capture_kit() -> bool {
+static SCREEN_CAPTURE_KIT_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+/// Whether capture can leave windows out (ScreenCaptureKit, macOS 12.3+).
+pub fn is_screen_capture_kit_available() -> bool {
     quartz::SckCapturer::is_available()
+}
+
+/// ScreenCaptureKit is used only while some windows must be left out of capture (the privacy mode
+/// image); otherwise capture keeps the original CGDisplayStream path.
+pub fn uses_screen_capture_kit() -> bool {
+    !quartz::excluded_window_ids().0.is_empty() && quartz::SckCapturer::is_available()
+}
+
+/// True once after a capturer had windows to leave out but fell back to CGDisplayStream.
+pub fn take_screen_capture_kit_fallback() -> bool {
+    SCREEN_CAPTURE_KIT_FALLBACK.swap(false, Ordering::AcqRel)
 }
 
 enum Backend {
@@ -61,6 +78,9 @@ impl Capturer {
                         warn,
                         "Failed to start ScreenCaptureKit, falling back to CGDisplayStream: {err}"
                     );
+                    if !excluded_window_ids.is_empty() {
+                        SCREEN_CAPTURE_KIT_FALLBACK.store(true, Ordering::Release);
+                    }
                     let f = frame.clone();
                     Backend::DisplayStream(
                         quartz::Capturer::new(

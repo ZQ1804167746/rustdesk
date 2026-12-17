@@ -462,6 +462,12 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    #[cfg(target_os = "macos")]
+    let value = if key == crate::privacy_mode::macos::OPTION_PRIVACY_MODE_IMAGE {
+        crate::privacy_mode::macos::import_image(&value)
+    } else {
+        value
+    };
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION

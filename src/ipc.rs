@@ -1113,6 +1113,12 @@ async fn handle(data: Data, stream: &mut Connection) {
                 if let Some(v) = value.get("privacy-mode-impl-key") {
                     crate::privacy_mode::switch(v);
                 }
+                #[cfg(target_os = "macos")]
+                let privacy_image_changed = value
+                    .get(crate::privacy_mode::macos::OPTION_PRIVACY_MODE_IMAGE)
+                    .map(|v| v.as_str())
+                    .unwrap_or_default()
+                    != Config::get_option(crate::privacy_mode::macos::OPTION_PRIVACY_MODE_IMAGE);
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                 if let Err(error) = crate::trusted_devices::config::update_options(value).await {
@@ -1130,6 +1136,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                     return;
                 }
                 allow_err!(stream.send(&Data::Options(None)).await);
+                #[cfg(target_os = "macos")]
+                if privacy_image_changed {
+                    std::thread::spawn(crate::privacy_mode::macos::on_image_option_changed);
+                }
                 // Not from a UI that hosts this IPC itself: its copy of the config can be older
                 // than the service's, and the sync sends all of it.
                 #[cfg(all(target_os = "linux", feature = "drm"))]

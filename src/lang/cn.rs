@@ -834,5 +834,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
         ("Remote terminal access requires an active desktop session", "访问远程终端需要一个活动的桌面会话"),
+        ("Privacy mode image", "隐私模式图片"),
+        ("privacy_mode_image_tip", "开启隐私模式时，本机屏幕显示这张图片，远程仍看到真实桌面。未选择时为黑屏。"),
+        ("Choose image", "选择图片"),
+        ("Use black screen", "使用黑屏"),
     ].iter().cloned().collect();
 }

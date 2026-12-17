@@ -1,5 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <Security/Authorization.h>
 #include <Security/AuthorizationTags.h>
@@ -326,6 +327,11 @@ static bool g_blackoutReapplicationScheduled = false;
 // CGDirectDisplayID can change when displays are reconnected, but UUID remains stable
 static std::map<std::string, std::vector<CGGammaValue>> g_originalGammas;
 
+// True while privacy mode covers the screens with the chosen image instead of the gamma blackout.
+static bool g_privacyOverlayMode = false;
+// Flag indicating whether a delayed overlay layout after display reconfiguration is already scheduled.
+static bool g_privacyOverlayLayoutScheduled = false;
+
 // The event source user data value used by enigo library for injected events.
 // This allows us to distinguish remote input (which should be allowed) from local physical input.
 // See: libs/enigo/src/macos/macos_impl.rs - ENIGO_INPUT_EXTRA_VALUE
@@ -497,7 +503,7 @@ static void RunBlackoutMonitor() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(GAMMA_CHECK_INTERVAL_MS * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         std::lock_guard<std::mutex> lock(g_privacyModeMutex);
         
-        if (!g_privacyModeActive) {
+        if (!g_privacyModeActive || g_privacyOverlayMode) {
             g_blackoutReapplicationScheduled = false;
             return;
         }
@@ -555,6 +561,284 @@ static void ScheduleDelayedBlackoutReapplication(const char* reason) {
     // and extend its monitoring period
 }
 
+// ---- Privacy mode image overlay ----
+// One borderless window per screen shows the chosen image above everything else. Capture leaves the
+// windows out (ScreenCaptureKit with these window IDs excluded), so the remote side still sees the desktop.
+// Alpha stays just below 1: a fully opaque window marks the windows it covers as occluded, and apps such as
+// browsers stop drawing then, which would leave the remote side with a stale picture.
+static const CGFloat kPrivacyOverlayAlpha = 0.99;
+static NSMutableArray *g_privacyOverlayWindows = nil;
+static CGImageRef g_privacyOverlayImage = NULL;
+
+// Returns a retained image, or NULL if the file cannot be read as an image.
+static CGImageRef PrivacyOverlayLoadImage(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return NULL;
+    }
+    CGImageRef result = NULL;
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        NSImage *image = p == nil ? nil : [[NSImage alloc] initWithContentsOfFile:p];
+        if (image != nil) {
+            CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+            if (cg != NULL) {
+                result = CGImageRetain(cg);
+            }
+            [image release];
+        }
+    }
+    return result;
+}
+
+static void PrivacyOverlayApplyImage(NSWindow *window) {
+    CALayer *layer = [[window contentView] layer];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contents = (id)g_privacyOverlayImage;
+    [CATransaction commit];
+}
+
+// Returns a window owned by the caller (+1).
+static NSWindow *PrivacyOverlayCreateWindow(NSRect frame) {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
+                                                   styleMask:NSWindowStyleMaskBorderless
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    [window setReleasedWhenClosed:NO];
+    [window setLevel:CGShieldingWindowLevel()];
+    [window setOpaque:NO];
+    [window setBackgroundColor:[NSColor blackColor]];
+    [window setAlphaValue:kPrivacyOverlayAlpha];
+    [window setHasShadow:NO];
+    [window setIgnoresMouseEvents:YES];
+    [window setSharingType:NSWindowSharingNone];
+    [window setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                  NSWindowCollectionBehaviorStationary |
+                                  NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                  NSWindowCollectionBehaviorIgnoresCycle];
+    // A layer-hosting view: AppKit leaves the layer contents alone. NSImageView cannot aspect-fill.
+    NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    CALayer *layer = [CALayer layer];
+    CGColorRef black = CGColorCreateGenericRGB(0, 0, 0, 1);
+    layer.backgroundColor = black;
+    CGColorRelease(black);
+    layer.contentsGravity = kCAGravityResizeAspectFill;
+    layer.masksToBounds = YES;
+    [view setLayer:layer];
+    [view setWantsLayer:YES];
+    [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+    [window setContentView:view];
+    [view release];
+    PrivacyOverlayApplyImage(window);
+    return window;
+}
+
+// Main thread only. Matches the windows to the current screens, creating or resizing them in place.
+static void PrivacyOverlayLayout(void) {
+    @autoreleasepool {
+        if (g_privacyOverlayWindows == nil) {
+            g_privacyOverlayWindows = [[NSMutableArray alloc] init];
+        }
+        NSArray *screens = [NSScreen screens];
+        NSUInteger count = [screens count];
+        for (NSUInteger i = 0; i < count; i++) {
+            NSRect frame = [[screens objectAtIndex:i] frame];
+            NSWindow *window = nil;
+            if (i < [g_privacyOverlayWindows count]) {
+                window = [g_privacyOverlayWindows objectAtIndex:i];
+                [window setFrame:frame display:YES];
+                PrivacyOverlayApplyImage(window);
+            } else {
+                window = PrivacyOverlayCreateWindow(frame);
+                [g_privacyOverlayWindows addObject:window];
+                [window release];
+            }
+            [window orderFrontRegardless];
+        }
+        while ([g_privacyOverlayWindows count] > count) {
+            NSWindow *window = [g_privacyOverlayWindows lastObject];
+            [window orderOut:nil];
+            [window close];
+            [g_privacyOverlayWindows removeLastObject];
+        }
+    }
+}
+
+// Main thread only.
+static void PrivacyOverlayDestroy(void) {
+    @autoreleasepool {
+        for (NSWindow *window in g_privacyOverlayWindows) {
+            [window orderOut:nil];
+            [window close];
+        }
+        [g_privacyOverlayWindows removeAllObjects];
+    }
+    if (g_privacyOverlayImage != NULL) {
+        CGImageRelease(g_privacyOverlayImage);
+        g_privacyOverlayImage = NULL;
+    }
+}
+
+// Main thread only. Writes up to cap window IDs, returns how many there are.
+static size_t PrivacyOverlayWindowIds(uint32_t *out, size_t cap) {
+    size_t n = 0;
+    for (NSWindow *window in g_privacyOverlayWindows) {
+        if (n < cap && out != NULL) {
+            out[n] = (uint32_t)[window windowNumber];
+        }
+        n++;
+    }
+    return n;
+}
+
+// Overlay window IDs for capture to leave out, readable from any thread.
+static std::mutex g_privacyOverlayIdsMutex;
+static std::vector<uint32_t> g_privacyOverlayIds;
+
+// Main thread only.
+static void PrivacyOverlayPublishIds() {
+    std::vector<uint32_t> ids(PrivacyOverlayWindowIds(NULL, 0));
+    PrivacyOverlayWindowIds(ids.data(), ids.size());
+    std::lock_guard<std::mutex> lock(g_privacyOverlayIdsMutex);
+    g_privacyOverlayIds = ids;
+}
+
+// Main thread, holding g_privacyModeMutex. Returns false if there is no readable image or no screen,
+// so the caller falls back to the gamma blackout.
+static bool ShowPrivacyOverlay(const char *imagePath) {
+    CGImageRef image = PrivacyOverlayLoadImage(imagePath);
+    if (image == NULL) {
+        if (imagePath != NULL && imagePath[0] != '\0') {
+            NSLog(@"Privacy mode: cannot read image %s, using blackout", imagePath);
+        }
+        return false;
+    }
+    if (g_privacyOverlayImage != NULL) {
+        CGImageRelease(g_privacyOverlayImage);
+    }
+    g_privacyOverlayImage = image;
+    PrivacyOverlayLayout();
+    if ([g_privacyOverlayWindows count] == 0) {
+        PrivacyOverlayDestroy();
+        return false;
+    }
+    PrivacyOverlayPublishIds();
+    return true;
+}
+
+// Main thread, holding g_privacyModeMutex.
+static void HidePrivacyOverlay() {
+    PrivacyOverlayDestroy();
+    PrivacyOverlayPublishIds();
+    g_privacyOverlayMode = false;
+}
+
+// Must be called while holding g_privacyModeMutex. NSScreen catches up with display changes a little
+// after the reconfiguration callback, so lay the windows out shortly afterwards, coalescing events.
+static void SchedulePrivacyOverlayLayout() {
+    if (g_privacyOverlayLayoutScheduled) {
+        return;
+    }
+    g_privacyOverlayLayoutScheduled = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+        g_privacyOverlayLayoutScheduled = false;
+        if (g_privacyModeActive && g_privacyOverlayMode) {
+            PrivacyOverlayLayout();
+            PrivacyOverlayPublishIds();
+        }
+    });
+}
+
+// Saves the original gamma of every online display and sets it to black.
+// Must be called while holding g_privacyModeMutex. On failure, restores what was changed and returns false.
+static bool EnableGammaBlackout() {
+    uint32_t count = 0;
+    CGGetOnlineDisplayList(0, NULL, &count);
+    std::vector<CGDirectDisplayID> displays(count);
+    CGGetOnlineDisplayList(count, displays.data(), &count);
+
+    uint32_t blackoutSuccessCount = 0;
+    uint32_t blackoutAttemptCount = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        CGDirectDisplayID d = displays[i];
+        std::string uuid = GetDisplayUUID(d);
+
+        if (uuid.empty()) {
+            NSLog(@"MacSetPrivacyMode: Failed to get UUID for display %u, privacy mode requires all displays", (unsigned)d);
+            // Privacy mode requires ALL connected displays to be successfully blacked out
+            // to ensure user privacy. If we can't identify a display (no UUID),
+            // we can't safely manage its state or restore it later.
+            // Restore gamma for displays that were already blacked out before this failure
+            if (!RestoreAllGammas()) {
+                // If any display failed to restore, use system reset as fallback
+                CGDisplayRestoreColorSyncSettings();
+            }
+            g_originalGammas.clear();
+            return false;
+        }
+
+        // Save original gamma using UUID as key (stable across reconnections)
+        if (g_originalGammas.find(uuid) == g_originalGammas.end()) {
+            uint32_t capacity = CGDisplayGammaTableCapacity(d);
+            if (capacity > 0) {
+                std::vector<CGGammaValue> red(capacity), green(capacity), blue(capacity);
+                uint32_t sampleCount = 0;
+                if (CGGetDisplayTransferByTable(d, capacity, red.data(), green.data(), blue.data(), &sampleCount) == kCGErrorSuccess) {
+                    std::vector<CGGammaValue> all;
+                    all.insert(all.end(), red.begin(), red.begin() + sampleCount);
+                    all.insert(all.end(), green.begin(), green.begin() + sampleCount);
+                    all.insert(all.end(), blue.begin(), blue.begin() + sampleCount);
+                    g_originalGammas[uuid] = all;
+                } else {
+                    NSLog(@"MacSetPrivacyMode: Failed to get gamma table for display %u (UUID: %s)", (unsigned)d, uuid.c_str());
+                }
+            } else {
+                NSLog(@"MacSetPrivacyMode: Display %u (UUID: %s) has zero gamma table capacity, not supported", (unsigned)d, uuid.c_str());
+            }
+        }
+
+        // Set to black only if we have saved original gamma for this display
+        if (g_originalGammas.find(uuid) != g_originalGammas.end()) {
+            uint32_t capacity = CGDisplayGammaTableCapacity(d);
+            if (capacity > 0) {
+                std::vector<CGGammaValue> zeros(capacity, 0.0f);
+                blackoutAttemptCount++;
+                CGError error = CGSetDisplayTransferByTable(d, capacity, zeros.data(), zeros.data(), zeros.data());
+                if (error != kCGErrorSuccess) {
+                    NSLog(@"MacSetPrivacyMode: Failed to blackout display (ID: %u, UUID: %s, error: %d)", (unsigned)d, uuid.c_str(), error);
+                } else {
+                    blackoutSuccessCount++;
+                }
+            } else {
+                NSLog(@"MacSetPrivacyMode: Display %u (UUID: %s) has zero gamma table capacity for blackout", (unsigned)d, uuid.c_str());
+            }
+        }
+    }
+
+    // Return false if any display failed to blackout - privacy mode requires ALL displays to be blacked out
+    if (blackoutAttemptCount > 0 && blackoutSuccessCount < blackoutAttemptCount) {
+        NSLog(@"MacSetPrivacyMode: Failed to blackout all displays (%u/%u succeeded)", blackoutSuccessCount, blackoutAttemptCount);
+        // Restore gamma for displays that were successfully blacked out
+        if (!RestoreAllGammas()) {
+            // If any display failed to restore, use system reset as fallback
+            NSLog(@"Some displays failed to restore gamma during cleanup, using CGDisplayRestoreColorSyncSettings as fallback");
+            CGDisplayRestoreColorSyncSettings();
+        }
+        g_originalGammas.clear();
+        return false;
+    }
+    return true;
+}
+
+// Main thread, holding g_privacyModeMutex. Undoes EnableGammaBlackout.
+static void DisableGammaBlackout() {
+    RestoreAllGammas();
+    CGDisplayRestoreColorSyncSettings();
+    g_originalGammas.clear();
+}
+
 // Display reconfiguration callback to handle display connect/disconnect events
 //
 // IMPORTANT: When errors occur in this callback, we use ScheduleAsyncPrivacyModeShutdown()
@@ -583,6 +867,12 @@ static void DisplayReconfigurationCallback(CGDirectDisplayID display, CGDisplayC
         return;
     }
     
+    if (g_privacyOverlayMode) {
+        // Gamma is untouched while the image covers the screens; just follow the screen layout.
+        SchedulePrivacyOverlayLayout();
+        return;
+    }
+
     if (flags & kCGDisplayAddFlag) {
         // A display was added - apply blackout to it
         NSLog(@"Display %u added during privacy mode, applying blackout", (unsigned)display);
@@ -783,13 +1073,18 @@ static bool TurnOffPrivacyModeInternal() {
     // 2. Input - restore (tear down EventTap on main thread)
     TeardownEventTapOnMainThread();
 
-    // 3. Gamma - restore using UUID to find current DisplayID
-    bool restoreSuccess = RestoreAllGammas();
-    
-    // 4. Fallback: Always call CGDisplayRestoreColorSyncSettings as a safety net
-    // This ensures displays return to normal even if our restoration failed or
-    // if the system (ColorSync/Night Shift) modified gamma during privacy mode
-    CGDisplayRestoreColorSyncSettings();
+    // 3. Screens - remove the image overlay, or restore gamma using UUID to find current DisplayID
+    bool restoreSuccess = true;
+    if (g_privacyOverlayMode) {
+        HidePrivacyOverlay();
+    } else {
+        restoreSuccess = RestoreAllGammas();
+
+        // 4. Fallback: Always call CGDisplayRestoreColorSyncSettings as a safety net
+        // This ensures displays return to normal even if our restoration failed or
+        // if the system (ColorSync/Night Shift) modified gamma during privacy mode
+        CGDisplayRestoreColorSyncSettings();
+    }
     
     // Clean up
     g_originalGammas.clear();
@@ -801,20 +1096,20 @@ static bool TurnOffPrivacyModeInternal() {
     return restoreSuccess;
 }
 
-extern "C" bool MacSetPrivacyMode(bool on) {
-    if (!on && ![NSThread isMainThread]) {
-        {
+extern "C" bool MacSetPrivacyMode(bool on, const char *imagePath) {
+    if (![NSThread isMainThread]) {
+        if (!on) {
             std::lock_guard<std::mutex> lock(g_privacyModeMutex);
             if (!g_privacyModeActive) {
                 return true;
             }
         }
-        // The blackout monitor, the reconfiguration callback and the deferred shutdown lock
-        // g_privacyModeMutex on the main thread, so the teardown must not wait for the main
-        // queue while holding the mutex. Turn privacy mode off on the main queue instead.
+        // The blackout monitor, the reconfiguration callback, the overlay layout and the deferred
+        // shutdown lock g_privacyModeMutex on the main thread, and the overlay windows must be created
+        // there, so do the work on the main queue without waiting for it while holding the mutex.
         __block bool result = true;
         dispatch_sync(dispatch_get_main_queue(), ^{
-            result = MacSetPrivacyMode(false);
+            result = MacSetPrivacyMode(on, imagePath);
         });
         return result;
     }
@@ -824,7 +1119,7 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         if (g_privacyModeActive) {
             return true;
         }
-        
+
         // 1. Input Blocking - set up EventTap on main thread
         if (!SetupEventTapOnMainThread()) {
             return false;
@@ -833,95 +1128,94 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         // 2. Register display reconfiguration callback to handle hot-plug events
         CGDisplayRegisterReconfigurationCallback(DisplayReconfigurationCallback, NULL);
 
-        // 3. Gamma Blackout
-        uint32_t count = 0;
-        CGGetOnlineDisplayList(0, NULL, &count);
-        std::vector<CGDirectDisplayID> displays(count);
-        CGGetOnlineDisplayList(count, displays.data(), &count);
-
-        uint32_t blackoutSuccessCount = 0;
-        uint32_t blackoutAttemptCount = 0;
-
-        for (uint32_t i = 0; i < count; i++) {
-            CGDirectDisplayID d = displays[i];
-            std::string uuid = GetDisplayUUID(d);
-            
-            if (uuid.empty()) {
-                NSLog(@"MacSetPrivacyMode: Failed to get UUID for display %u, privacy mode requires all displays", (unsigned)d);
-                // Privacy mode requires ALL connected displays to be successfully blacked out 
-                // to ensure user privacy. If we can't identify a display (no UUID), 
-                // we can't safely manage its state or restore it later.
-                // Therefore, we must abort the entire operation and clean up any resources
-                // already allocated (like event taps and reconfiguration callbacks).
-                CGDisplayRemoveReconfigurationCallback(DisplayReconfigurationCallback, NULL);
-                TeardownEventTapOnMainThread();
-                // Restore gamma for displays that were already blacked out before this failure
-                if (!RestoreAllGammas()) {
-                    // If any display failed to restore, use system reset as fallback
-                    CGDisplayRestoreColorSyncSettings();
-                }
-                g_originalGammas.clear();
-                return false;
-            }
-            
-            // Save original gamma using UUID as key (stable across reconnections)
-            if (g_originalGammas.find(uuid) == g_originalGammas.end()) {
-                uint32_t capacity = CGDisplayGammaTableCapacity(d);
-                if (capacity > 0) {
-                    std::vector<CGGammaValue> red(capacity), green(capacity), blue(capacity);
-                    uint32_t sampleCount = 0;
-                    if (CGGetDisplayTransferByTable(d, capacity, red.data(), green.data(), blue.data(), &sampleCount) == kCGErrorSuccess) {
-                        std::vector<CGGammaValue> all;
-                        all.insert(all.end(), red.begin(), red.begin() + sampleCount);
-                        all.insert(all.end(), green.begin(), green.begin() + sampleCount);
-                        all.insert(all.end(), blue.begin(), blue.begin() + sampleCount);
-                        g_originalGammas[uuid] = all;
-                    } else {
-                        NSLog(@"MacSetPrivacyMode: Failed to get gamma table for display %u (UUID: %s)", (unsigned)d, uuid.c_str());
-                    }
-                } else {
-                    NSLog(@"MacSetPrivacyMode: Display %u (UUID: %s) has zero gamma table capacity, not supported", (unsigned)d, uuid.c_str());
-                }
-            }
-
-            // Set to black only if we have saved original gamma for this display
-            if (g_originalGammas.find(uuid) != g_originalGammas.end()) {
-                uint32_t capacity = CGDisplayGammaTableCapacity(d);
-                if (capacity > 0) {
-                    std::vector<CGGammaValue> zeros(capacity, 0.0f);
-                    blackoutAttemptCount++;
-                    CGError error = CGSetDisplayTransferByTable(d, capacity, zeros.data(), zeros.data(), zeros.data());
-                    if (error != kCGErrorSuccess) {
-                        NSLog(@"MacSetPrivacyMode: Failed to blackout display (ID: %u, UUID: %s, error: %d)", (unsigned)d, uuid.c_str(), error);
-                    } else {
-                        blackoutSuccessCount++;
-                    }
-                } else {
-                    NSLog(@"MacSetPrivacyMode: Display %u (UUID: %s) has zero gamma table capacity for blackout", (unsigned)d, uuid.c_str());
-                }
-            }
-        }
-        
-        // Return false if any display failed to blackout - privacy mode requires ALL displays to be blacked out
-        if (blackoutAttemptCount > 0 && blackoutSuccessCount < blackoutAttemptCount) {
-            NSLog(@"MacSetPrivacyMode: Failed to blackout all displays (%u/%u succeeded)", blackoutSuccessCount, blackoutAttemptCount);
+        // 3. Cover the screens: the chosen image, or the gamma blackout if there is none,
+        //    it cannot be read, or capture cannot leave its windows out (imagePath is NULL then).
+        if (ShowPrivacyOverlay(imagePath)) {
+            g_privacyOverlayMode = true;
+        } else if (!EnableGammaBlackout()) {
             // Clean up: unregister callback and disable event tap since we're failing
             CGDisplayRemoveReconfigurationCallback(DisplayReconfigurationCallback, NULL);
             TeardownEventTapOnMainThread();
-            // Restore gamma for displays that were successfully blacked out
-            if (!RestoreAllGammas()) {
-                // If any display failed to restore, use system reset as fallback
-                NSLog(@"Some displays failed to restore gamma during cleanup, using CGDisplayRestoreColorSyncSettings as fallback");
-                CGDisplayRestoreColorSyncSettings();
-            }
-            g_originalGammas.clear();
             return false;
         }
-        
+
         g_privacyModeActive = true;
         return true;
 
     } else {
         return TurnOffPrivacyModeInternal();
     }
+}
+
+// Applies a new image while privacy mode is on (NULL or empty: the blackout).
+// Returns 1 if the screens switched between the image and the blackout, so capture must be recreated
+// (only the image needs ScreenCaptureKit), otherwise 0.
+extern "C" int MacPrivacyModeSetImage(const char *imagePath) {
+    if (![NSThread isMainThread]) {
+        __block int result = 0;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            result = MacPrivacyModeSetImage(imagePath);
+        });
+        return result;
+    }
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    if (!g_privacyModeActive) {
+        return 0;
+    }
+    if (g_privacyOverlayMode) {
+        CGImageRef image = PrivacyOverlayLoadImage(imagePath);
+        if (image != NULL) {
+            CGImageRelease(g_privacyOverlayImage);
+            g_privacyOverlayImage = image;
+            PrivacyOverlayLayout();
+            return 0;
+        }
+        HidePrivacyOverlay();
+        if (!EnableGammaBlackout()) {
+            ScheduleAsyncPrivacyModeShutdown("Failed to black out the screens after the image was removed");
+        }
+        return 1;
+    }
+    if (imagePath == NULL || imagePath[0] == '\0') {
+        return 0;
+    }
+    if (!ShowPrivacyOverlay(imagePath)) {
+        return 0;
+    }
+    g_privacyOverlayMode = true;
+    DisableGammaBlackout();
+    return 1;
+}
+
+// Called when capture could not use ScreenCaptureKit: the remote side would see only the image, so
+// cover the screens with the gamma blackout instead. Returns false if privacy mode has to be turned off.
+extern "C" bool MacPrivacyModeFallbackToBlackout() {
+    if (![NSThread isMainThread]) {
+        __block bool result = true;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            result = MacPrivacyModeFallbackToBlackout();
+        });
+        return result;
+    }
+    std::lock_guard<std::mutex> lock(g_privacyModeMutex);
+    if (!g_privacyModeActive || !g_privacyOverlayMode) {
+        return true;
+    }
+    HidePrivacyOverlay();
+    if (EnableGammaBlackout()) {
+        return true;
+    }
+    ScheduleAsyncPrivacyModeShutdown("Failed to black out the screens after ScreenCaptureKit failed");
+    return false;
+}
+
+// Window IDs of the image overlay, for capture to leave out. Any thread.
+// Writes up to cap IDs and returns how many there are.
+extern "C" size_t MacPrivacyModeOverlayWindowIds(uint32_t *out, size_t cap) {
+    std::lock_guard<std::mutex> lock(g_privacyOverlayIdsMutex);
+    size_t n = g_privacyOverlayIds.size();
+    for (size_t i = 0; i < n && i < cap; i++) {
+        out[i] = g_privacyOverlayIds[i];
+    }
+    return n;
 }
