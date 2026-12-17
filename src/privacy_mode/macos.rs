@@ -94,7 +94,9 @@ pub fn import_image(source: &str) -> String {
         ));
         if let Err(err) = std::fs::copy(source_path, &target) {
             log::error!("Failed to copy the privacy mode image {}: {}", source, err);
-            return Config::get_option(OPTION_PRIVACY_MODE_IMAGE);
+            // Keep the current image. This runs in the UI process, whose Config is not updated
+            // when the server saves options, so read the UI's option cache instead.
+            return crate::ui_interface::get_option(OPTION_PRIVACY_MODE_IMAGE);
         }
         target.to_string_lossy().to_string()
     };
