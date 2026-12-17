@@ -6,6 +6,7 @@
 #include <Security/AuthorizationTags.h>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
 #include <vector>
 #include <map>
 #include <set>
@@ -633,6 +634,83 @@ static NSWindow *PrivacyOverlayCreateWindow(NSRect frame) {
     return window;
 }
 
+// Switching spaces (entering or leaving full screen, switching to an app in another space, Mission
+// Control) animates the spaces, and windows that join all spaces are not drawn meanwhile, so the desktop
+// showed for half a second each time. A space of their own, kept above the others, holds the windows
+// through it. SkyLight is private: without it the windows stay where AppKit put them.
+typedef int PrivacySLSConnectionID;
+typedef uint64_t PrivacySLSSpaceID;
+static const int kPrivacyOverlaySpaceLevel = 100;
+static PrivacySLSSpaceID g_privacyOverlaySpace = 0;
+static struct {
+    bool loaded;
+    PrivacySLSConnectionID (*mainConnectionID)(void);
+    PrivacySLSSpaceID (*spaceCreate)(PrivacySLSConnectionID, int, CFDictionaryRef);
+    void (*spaceSetAbsoluteLevel)(PrivacySLSConnectionID, PrivacySLSSpaceID, int);
+    void (*showSpaces)(PrivacySLSConnectionID, CFArrayRef);
+    void (*hideSpaces)(PrivacySLSConnectionID, CFArrayRef);
+    void (*spaceDestroy)(PrivacySLSConnectionID, PrivacySLSSpaceID);
+    void (*spaceAddWindowsAndRemoveFromSpaces)(PrivacySLSConnectionID, PrivacySLSSpaceID, CFArrayRef, int);
+} g_privacySLS;
+
+static bool PrivacyOverlayLoadSkyLight(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (h == NULL) {
+            return;
+        }
+        g_privacySLS.mainConnectionID = (PrivacySLSConnectionID (*)(void))dlsym(h, "SLSMainConnectionID");
+        g_privacySLS.spaceCreate = (PrivacySLSSpaceID (*)(PrivacySLSConnectionID, int, CFDictionaryRef))dlsym(h, "SLSSpaceCreate");
+        g_privacySLS.spaceSetAbsoluteLevel = (void (*)(PrivacySLSConnectionID, PrivacySLSSpaceID, int))dlsym(h, "SLSSpaceSetAbsoluteLevel");
+        g_privacySLS.showSpaces = (void (*)(PrivacySLSConnectionID, CFArrayRef))dlsym(h, "SLSShowSpaces");
+        g_privacySLS.hideSpaces = (void (*)(PrivacySLSConnectionID, CFArrayRef))dlsym(h, "SLSHideSpaces");
+        g_privacySLS.spaceDestroy = (void (*)(PrivacySLSConnectionID, PrivacySLSSpaceID))dlsym(h, "SLSSpaceDestroy");
+        g_privacySLS.spaceAddWindowsAndRemoveFromSpaces = (void (*)(PrivacySLSConnectionID, PrivacySLSSpaceID, CFArrayRef, int))dlsym(h, "SLSSpaceAddWindowsAndRemoveFromSpaces");
+        g_privacySLS.loaded = g_privacySLS.mainConnectionID && g_privacySLS.spaceCreate && g_privacySLS.spaceSetAbsoluteLevel &&
+                              g_privacySLS.showSpaces && g_privacySLS.hideSpaces && g_privacySLS.spaceDestroy &&
+                              g_privacySLS.spaceAddWindowsAndRemoveFromSpaces;
+        if (!g_privacySLS.loaded) {
+            NSLog(@"Privacy mode: SkyLight space functions missing, the image may hide while spaces switch");
+        }
+    });
+    return g_privacySLS.loaded;
+}
+
+// Main thread only. Creates the space on first use and moves every overlay window into it.
+static void PrivacyOverlayMoveToOwnSpace(void) {
+    if ([g_privacyOverlayWindows count] == 0 || !PrivacyOverlayLoadSkyLight()) {
+        return;
+    }
+    PrivacySLSConnectionID cid = g_privacySLS.mainConnectionID();
+    if (g_privacyOverlaySpace == 0) {
+        PrivacySLSSpaceID space = g_privacySLS.spaceCreate(cid, 1, NULL);
+        if (space == 0) {
+            NSLog(@"Privacy mode: cannot create a space for the image");
+            return;
+        }
+        g_privacySLS.spaceSetAbsoluteLevel(cid, space, kPrivacyOverlaySpaceLevel);
+        g_privacySLS.showSpaces(cid, (CFArrayRef)@[ @(space) ]);
+        g_privacyOverlaySpace = space;
+    }
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSWindow *window in g_privacyOverlayWindows) {
+        [ids addObject:@([window windowNumber])];
+    }
+    g_privacySLS.spaceAddWindowsAndRemoveFromSpaces(cid, g_privacyOverlaySpace, (CFArrayRef)ids, 7);
+}
+
+// Main thread only, after the windows are gone.
+static void PrivacyOverlayReleaseSpace(void) {
+    if (g_privacyOverlaySpace == 0) {
+        return;
+    }
+    PrivacySLSConnectionID cid = g_privacySLS.mainConnectionID();
+    g_privacySLS.hideSpaces(cid, (CFArrayRef)@[ @(g_privacyOverlaySpace) ]);
+    g_privacySLS.spaceDestroy(cid, g_privacyOverlaySpace);
+    g_privacyOverlaySpace = 0;
+}
+
 // Main thread only. Matches the windows to the current screens, creating or resizing them in place.
 static void PrivacyOverlayLayout(void) {
     @autoreleasepool {
@@ -661,6 +739,7 @@ static void PrivacyOverlayLayout(void) {
             [window close];
             [g_privacyOverlayWindows removeLastObject];
         }
+        PrivacyOverlayMoveToOwnSpace();
     }
 }
 
@@ -672,6 +751,7 @@ static void PrivacyOverlayDestroy(void) {
             [window close];
         }
         [g_privacyOverlayWindows removeAllObjects];
+        PrivacyOverlayReleaseSpace();
     }
     if (g_privacyOverlayImage != NULL) {
         CGImageRelease(g_privacyOverlayImage);
@@ -703,6 +783,88 @@ static void PrivacyOverlayPublishIds() {
     g_privacyOverlayIds = ids;
 }
 
+// The pointer is drawn above every window, so the image cannot cover it: hide it while the image is up.
+// The system shows it again whenever its shape changes, so a timer hides it again. A background process
+// can hide it only with the private SetsCursorInBackground connection property. The Dock still brings it
+// back while the pointer is over the Dock. Showing and hiding leave CGSCurrentCursorSeed alone, so capture
+// does not resend the shape.
+typedef int PrivacyCGSConnectionID;
+static struct {
+    bool loaded;
+    PrivacyCGSConnectionID (*defaultConnection)(void);
+    CGError (*setConnectionProperty)(PrivacyCGSConnectionID, PrivacyCGSConnectionID, CFStringRef, CFTypeRef);
+    int (*currentCursorSeed)(void);
+} g_privacyCGS;
+static dispatch_queue_t g_cursorHideQueue = NULL;
+static dispatch_source_t g_cursorHideTimer = NULL;
+static int g_cursorHideLastSeed = 0;
+
+static bool PrivacyCursorLoad(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_privacyCGS.defaultConnection = (PrivacyCGSConnectionID (*)(void))dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+        g_privacyCGS.setConnectionProperty = (CGError (*)(PrivacyCGSConnectionID, PrivacyCGSConnectionID, CFStringRef, CFTypeRef))dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+        g_privacyCGS.currentCursorSeed = (int (*)(void))dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed");
+        g_privacyCGS.loaded = g_privacyCGS.defaultConnection && g_privacyCGS.setConnectionProperty && g_privacyCGS.currentCursorSeed;
+        if (!g_privacyCGS.loaded) {
+            NSLog(@"Privacy mode: cursor functions missing, the pointer stays visible");
+        }
+    });
+    return g_privacyCGS.loaded;
+}
+
+static void PrivacyCursorSetHideInBackground(bool on) {
+    PrivacyCGSConnectionID cid = g_privacyCGS.defaultConnection();
+    g_privacyCGS.setConnectionProperty(cid, cid, CFSTR("SetsCursorInBackground"), on ? kCFBooleanTrue : kCFBooleanFalse);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// Main thread only.
+static void StartPrivacyCursorHide(void) {
+    if (g_cursorHideTimer != NULL || !PrivacyCursorLoad()) {
+        return;
+    }
+    if (g_cursorHideQueue == NULL) {
+        g_cursorHideQueue = dispatch_queue_create("com.carriez.rustdesk.privacy-cursor", DISPATCH_QUEUE_SERIAL);
+    }
+    dispatch_sync(g_cursorHideQueue, ^{
+        PrivacyCursorSetHideInBackground(true);
+        CGDisplayHideCursor(kCGNullDirectDisplay);
+        g_cursorHideLastSeed = g_privacyCGS.currentCursorSeed();
+    });
+    g_cursorHideTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_cursorHideQueue);
+    dispatch_source_set_timer(g_cursorHideTimer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC),
+                              10 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(g_cursorHideTimer, ^{
+        int seed = g_privacyCGS.currentCursorSeed();
+        if (!CGCursorIsVisible() && seed == g_cursorHideLastSeed) {
+            return;
+        }
+        g_cursorHideLastSeed = seed;
+        // Show, then hide: the hide count stays at one, where hiding alone would stack it.
+        PrivacyCursorSetHideInBackground(true);
+        CGDisplayShowCursor(kCGNullDirectDisplay);
+        CGDisplayHideCursor(kCGNullDirectDisplay);
+    });
+    dispatch_resume(g_cursorHideTimer);
+}
+
+// Main thread only.
+static void StopPrivacyCursorHide(void) {
+    if (g_cursorHideTimer == NULL) {
+        return;
+    }
+    dispatch_source_cancel(g_cursorHideTimer);
+    dispatch_release(g_cursorHideTimer);
+    g_cursorHideTimer = NULL;
+    dispatch_sync(g_cursorHideQueue, ^{
+        CGDisplayShowCursor(kCGNullDirectDisplay);
+        PrivacyCursorSetHideInBackground(false);
+    });
+}
+#pragma clang diagnostic pop
+
 // Main thread, holding g_privacyModeMutex. Returns false if there is no readable image or no screen,
 // so the caller falls back to the gamma blackout.
 static bool ShowPrivacyOverlay(const char *imagePath) {
@@ -723,11 +885,13 @@ static bool ShowPrivacyOverlay(const char *imagePath) {
         return false;
     }
     PrivacyOverlayPublishIds();
+    StartPrivacyCursorHide();
     return true;
 }
 
 // Main thread, holding g_privacyModeMutex.
 static void HidePrivacyOverlay() {
+    StopPrivacyCursorHide();
     PrivacyOverlayDestroy();
     PrivacyOverlayPublishIds();
     g_privacyOverlayMode = false;
